@@ -6,8 +6,10 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
@@ -19,6 +21,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.widget.Toast;
@@ -46,6 +49,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *     (the download keeps going even after the intro is finished).
  *  4. When the download is finished, the APK is checked (same package name, not a downgrade)
  *     and installed with PackageInstaller.
+ *
+ * No receiver is declared in AndroidManifest.xml on purpose. PojavApplication wraps its base
+ * context (LocaleUtils), and Android crashes when it starts a manifest receiver in that case
+ * ("LocaleUtils cannot be cast to ContextImpl"). So the download is watched with a small
+ * background thread, and the install result receiver is registered in code.
  *
  * Which version is "installed"?
  *  - After this class installs an update, the tag of that update is stored.
@@ -100,10 +108,13 @@ public final class AppUpdater {
     private static final String K_PENDING_TAG = "pending_tag";
     private static final String K_PENDING_START = "pending_started_at";
 
+    private static final String ACTION_INSTALL_RESULT = "net.kdt.pojavlaunch.UPDATE_INSTALL_RESULT";
     private static final String CHANNEL_ID = "app_update";
     private static final int NOTIFICATION_ID = 7421;
 
     private static final AtomicBoolean sRunning = new AtomicBoolean(false);
+    private static final AtomicBoolean sWatching = new AtomicBoolean(false);
+    private static boolean sInstallReceiverRegistered = false;
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
 
     /** Short text that explains why the last GitHub request failed. */
@@ -130,12 +141,8 @@ public final class AppUpdater {
         thread.start();
     }
 
-    /** Called by UpdateDownloadReceiver when the DownloadManager finishes a download. */
-    static void onDownloadFinished(Context context, long downloadId) {
-        SharedPreferences p = prefs(context);
-        if (downloadId < 0 || downloadId != p.getLong(K_DL_ID, -1)) return; // not our download
-
-        int status = getDownloadInt(context, downloadId, DownloadManager.COLUMN_STATUS);
+    /** Checks a finished download. Success: the APK is installed. Failure: it is cleared and retried later. */
+    private static void handleDownloadFinished(Context context, SharedPreferences p, long downloadId, int status) {
         if (status == DownloadManager.STATUS_SUCCESSFUL) {
             p.edit().putBoolean(K_DL_DONE, true).apply();
             String tag = p.getString(K_DL_TAG, "");
@@ -147,6 +154,53 @@ public final class AppUpdater {
                     + "). Is the APK uploaded to the release?");
             clearDownload(context, p);
         }
+    }
+
+    /**
+     * Waits (on a background thread) until the running download is finished, then installs it.
+     * If the app is closed before that, runCheck() finishes the job the next time the app opens.
+     */
+    private static void watchDownload(final Context ctx) {
+        if (!sWatching.compareAndSet(false, true)) return;
+        Thread thread = new Thread(() -> {
+            try {
+                SharedPreferences p = prefs(ctx);
+                long deadline = SystemClock.uptimeMillis() + 60 * 60 * 1000L; // watch for up to 1 hour
+                while (SystemClock.uptimeMillis() < deadline) {
+                    long id = p.getLong(K_DL_ID, -1);
+                    if (id < 0 || p.getBoolean(K_DL_DONE, false)) return;
+
+                    int status = getDownloadInt(ctx, id, DownloadManager.COLUMN_STATUS);
+                    if (status != DownloadManager.STATUS_PENDING
+                            && status != DownloadManager.STATUS_RUNNING
+                            && status != DownloadManager.STATUS_PAUSED) {
+                        handleDownloadFinished(ctx, p, id, status);
+                        return;
+                    }
+                    Thread.sleep(2000);
+                }
+            } catch (InterruptedException ignored) {
+            } catch (Throwable t) {
+                Log.e(TAG, "Download watcher failed", t);
+            } finally {
+                sWatching.set(false);
+            }
+        }, "AppUpdater-download");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** Registers the install result receiver in code (not in the manifest, see the class comment). */
+    private static synchronized void registerInstallReceiver(Context ctx) {
+        if (sInstallReceiverRegistered) return;
+        IntentFilter filter = new IntentFilter(ACTION_INSTALL_RESULT);
+        BroadcastReceiver receiver = new UpdateInstallReceiver();
+        if (Build.VERSION.SDK_INT >= 33) {
+            ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            ctx.registerReceiver(receiver, filter);
+        }
+        sInstallReceiverRegistered = true;
     }
 
     /** Called by UpdateInstallReceiver with the result from PackageInstaller. */
@@ -191,6 +245,20 @@ public final class AppUpdater {
         resolvePendingInstall(ctx, p);
         String installed = p.getString(K_INSTALLED_TAG, "");
         String failed = p.getString(K_FAILED_TAG, "");
+
+        // 0) A download was started earlier: wait for it, or finish it if it ended while the app was closed.
+        long dlId = p.getLong(K_DL_ID, -1);
+        if (dlId >= 0 && !p.getBoolean(K_DL_DONE, false)) {
+            int dlStatus = getDownloadInt(ctx, dlId, DownloadManager.COLUMN_STATUS);
+            if (dlStatus == DownloadManager.STATUS_PENDING
+                    || dlStatus == DownloadManager.STATUS_RUNNING
+                    || dlStatus == DownloadManager.STATUS_PAUSED) {
+                watchDownload(ctx);
+            } else {
+                handleDownloadFinished(ctx, p, dlId, dlStatus);
+            }
+            return;
+        }
 
         // 1) A newer APK is already downloaded: install it now (works without internet).
         String dlTag = p.getString(K_DL_TAG, "");
@@ -240,6 +308,7 @@ public final class AppUpdater {
         }
         status(ctx, "Update found: " + latest + ". Downloading in background...");
         startDownload(ctx, p, latest, apkUrl);
+        watchDownload(ctx);
     }
 
     /** If an update was started earlier, check whether it really got installed. */
@@ -529,7 +598,8 @@ public final class AppUpdater {
                     session.fsync(out);
                 }
 
-                Intent resultIntent = new Intent(ctx, UpdateInstallReceiver.class);
+                registerInstallReceiver(ctx);
+                Intent resultIntent = new Intent(ACTION_INSTALL_RESULT).setPackage(ctx.getPackageName());
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
                 PendingIntent pending = PendingIntent.getBroadcast(ctx, sessionId, resultIntent, flags);
