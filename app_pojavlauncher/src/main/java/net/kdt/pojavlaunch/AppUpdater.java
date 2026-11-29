@@ -23,31 +23,34 @@ import android.provider.Settings;
 import android.util.Log;
 import android.widget.Toast;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.text.SimpleDateFormat;
-import java.util.Locale;
-import java.util.TimeZone;
+import java.net.URLDecoder;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Automatic updater that uses GitHub Releases.
+ * Automatic updater that uses GitHub Releases WITHOUT the GitHub API
+ * (the API has a small rate limit, normal github.com pages do not).
  *
  * How it works:
  *  1. checkInBackground() is called when the intro screen opens. It runs on a background thread.
- *  2. It reads the newest GitHub release. If that release was published AFTER the currently
- *     installed version was installed, its APK is downloaded with the system DownloadManager
- *     (the download keeps going even if the intro is already finished).
- *  3. When the download is finished, the APK is checked (same package name, not a downgrade)
+ *  2. It opens https://github.com/OWNER/REPO/releases/latest . GitHub redirects that address to
+ *     the newest release (".../releases/tag/v1.0.3"), so the newest tag is read from the redirect.
+ *  3. If that tag is higher than the installed version, the APK is downloaded from
+ *     https://github.com/OWNER/REPO/releases/download/TAG/APK_NAME with the system DownloadManager
+ *     (the download keeps going even after the intro is finished).
+ *  4. When the download is finished, the APK is checked (same package name, not a downgrade)
  *     and installed with PackageInstaller.
+ *
+ * Which version is "installed"?
+ *  - After this class installs an update, the tag of that update is stored.
+ *  - On the very first run there is nothing stored. Then APP_VERSION is used when it is set,
+ *    otherwise the newest release at that moment is assumed to be installed.
  *
  * Android rules you cannot get around:
  *  - The user must allow "Install unknown apps" for this app once.
@@ -62,11 +65,20 @@ public final class AppUpdater {
     private static final String GITHUB_OWNER = "greeko2030-afk";
     private static final String GITHUB_REPO = "PojavLauncher";
 
-    /** If a release has more than one APK, this file name is chosen first. */
-    private static final String PREFERRED_APK_NAME = "Supersonic-Client-beta.apk";
+    /**
+     * Names of the APK file inside the release. GitHub links are case sensitive, so every
+     * spelling that you use must be listed here. The first one that exists is used.
+     */
+    private static final String[] APK_NAMES = {
+            "Supersonic-Client-beta.apk",
+            "Supersonic-Client-Beta.apk"
+    };
 
-    /** true: also use releases that are marked as "pre-release" on GitHub. */
-    private static final boolean INCLUDE_PRERELEASES = true;
+    /**
+     * Version of THIS build, for example "v1.0.3". Optional.
+     * Leave it empty ("") to assume that the newest release is installed on the first run.
+     */
+    private static final String APP_VERSION = "";
 
     /** true: download only on Wi-Fi (the APK is big, so this can save mobile data). */
     private static final boolean WIFI_ONLY = false;
@@ -75,18 +87,17 @@ public final class AppUpdater {
     private static final boolean SHOW_STATUS_TOASTS = true;
 
     private static final int HTTP_TIMEOUT_MS = 10000;
-    private static final long CHECK_THROTTLE_MS = 60 * 1000L; // do not call GitHub more than once a minute
+    private static final long CHECK_THROTTLE_MS = 60 * 1000L; // check GitHub at most once a minute
 
     // ------------------------------------------------------------------ internals
-    private static final String PREFS = "app_updater";
+    private static final String PREFS = "app_updater_tags";
     private static final String K_LAST_CHECK = "last_check";
-    private static final String K_INSTALLED_PUB = "installed_published_at"; // release we installed ourselves
-    private static final String K_FAILED_PUB = "failed_published_at";       // release that can never be installed
+    private static final String K_INSTALLED_TAG = "installed_tag";   // version that is installed
+    private static final String K_FAILED_TAG = "failed_tag";         // release that cannot be installed
     private static final String K_DL_ID = "download_id";
-    private static final String K_DL_PUB = "download_published_at";
     private static final String K_DL_TAG = "download_tag";
     private static final String K_DL_DONE = "download_done";
-    private static final String K_PENDING_PUB = "pending_published_at";
+    private static final String K_PENDING_TAG = "pending_tag";
     private static final String K_PENDING_START = "pending_started_at";
 
     private static final String CHANNEL_ID = "app_update";
@@ -95,13 +106,10 @@ public final class AppUpdater {
     private static final AtomicBoolean sRunning = new AtomicBoolean(false);
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
 
-    private AppUpdater() { }
+    /** Short text that explains why the last GitHub request failed. */
+    private static volatile String sLastError = "unknown error";
 
-    private static final class ReleaseInfo {
-        String tag;
-        String apkUrl;
-        long publishedAtMs;
-    }
+    private AppUpdater() { }
 
     // ================================================================== public API
 
@@ -127,16 +135,16 @@ public final class AppUpdater {
         SharedPreferences p = prefs(context);
         if (downloadId < 0 || downloadId != p.getLong(K_DL_ID, -1)) return; // not our download
 
-        int status = getDownloadStatus(context, downloadId);
+        int status = getDownloadInt(context, downloadId, DownloadManager.COLUMN_STATUS);
         if (status == DownloadManager.STATUS_SUCCESSFUL) {
             p.edit().putBoolean(K_DL_DONE, true).apply();
-            long pub = p.getLong(K_DL_PUB, 0);
-            Log.i(TAG, "Download finished, installing " + p.getString(K_DL_TAG, "?"));
+            String tag = p.getString(K_DL_TAG, "");
             status(context, "Update downloaded, installing...");
-            installDownloadedApk(context, p, pub);
+            installDownloadedApk(context, p, tag);
         } else {
-            Log.w(TAG, "Download failed, status=" + status);
-            status(context, "Update download failed");
+            int reason = getDownloadInt(context, downloadId, DownloadManager.COLUMN_REASON);
+            status(context, "Update download failed (reason " + reason
+                    + "). Is the APK uploaded to the release?");
             clearDownload(context, p);
         }
     }
@@ -163,14 +171,14 @@ public final class AppUpdater {
             case PackageInstaller.STATUS_FAILURE_STORAGE:
             case PackageInstaller.STATUS_FAILURE_BLOCKED:
                 // The user cancelled or the phone is full. Try again on the next app start.
-                p.edit().remove(K_PENDING_PUB).remove(K_PENDING_START).apply();
+                p.edit().remove(K_PENDING_TAG).remove(K_PENDING_START).apply();
                 showToast(context, "Update was not installed. It will be tried again next time.");
                 return;
             default:
-                // Signature mismatch, invalid APK, conflict... retrying will never work for this release.
-                long pub = p.getLong(K_PENDING_PUB, p.getLong(K_DL_PUB, 0));
-                p.edit().remove(K_PENDING_PUB).remove(K_PENDING_START).apply();
-                markFailed(context, p, pub);
+                // Signature mismatch, invalid APK, conflict... retrying never works for this release.
+                String tag = p.getString(K_PENDING_TAG, p.getString(K_DL_TAG, ""));
+                p.edit().remove(K_PENDING_TAG).remove(K_PENDING_START).apply();
+                markFailed(context, p, tag);
                 showToast(context, "Update failed: " + message);
         }
     }
@@ -181,15 +189,15 @@ public final class AppUpdater {
         SharedPreferences p = prefs(ctx);
 
         resolvePendingInstall(ctx, p);
-        long threshold = getInstalledThreshold(ctx, p);
-        long failed = p.getLong(K_FAILED_PUB, 0);
+        String installed = p.getString(K_INSTALLED_TAG, "");
+        String failed = p.getString(K_FAILED_TAG, "");
 
         // 1) A newer APK is already downloaded: install it now (works without internet).
-        long dlPub = p.getLong(K_DL_PUB, 0);
+        String dlTag = p.getString(K_DL_TAG, "");
         File apk = getApkFile(ctx);
-        if (p.getBoolean(K_DL_DONE, false) && dlPub > threshold && dlPub != failed
-                && apk != null && apk.exists()) {
-            installDownloadedApk(ctx, p, dlPub);
+        if (p.getBoolean(K_DL_DONE, false) && !dlTag.isEmpty() && !dlTag.equals(failed)
+                && isNewer(dlTag, installed) && apk != null && apk.exists()) {
+            installDownloadedApk(ctx, p, dlTag);
             return;
         }
 
@@ -199,48 +207,45 @@ public final class AppUpdater {
         if (!isOnline(ctx)) return;
         p.edit().putLong(K_LAST_CHECK, now).apply();
 
-        ReleaseInfo release = fetchLatestRelease();
-        if (release == null) {
+        String latest = fetchLatestTag();
+        if (latest == null) {
             status(ctx, "Update check failed: " + sLastError);
             return;
         }
-        Log.i(TAG, "Latest release: " + release.tag + " apkUploaded=" + release.publishedAtMs
-                + " installedThreshold=" + threshold);
+        Log.i(TAG, "Latest release: " + latest + ", installed: " + installed);
 
-        if (release.publishedAtMs <= threshold) {         // already up to date
-            status(ctx, "No update. GitHub APK (" + release.tag + "): " + formatTime(release.publishedAtMs)
-                    + ", installed app: " + formatTime(threshold));
+        // First run: decide which version is installed.
+        if (installed.isEmpty()) {
+            installed = APP_VERSION.isEmpty() ? latest : APP_VERSION;
+            p.edit().putString(K_INSTALLED_TAG, installed).apply();
+        }
+
+        if (!isNewer(latest, installed)) {
+            status(ctx, "No update. Latest release: " + latest + ", installed: " + installed);
             return;
         }
-        if (release.publishedAtMs == failed) return;      // this release cannot be installed
+        if (latest.equals(failed)) return; // this release cannot be installed
 
         // 3) Do nothing if this release is already downloading or downloaded.
-        if (dlPub == release.publishedAtMs
+        if (dlTag.equals(latest)
                 && (p.getBoolean(K_DL_DONE, false) || isDownloadActive(ctx, p.getLong(K_DL_ID, -1)))) {
             return;
         }
-        status(ctx, "Update found: " + release.tag + ". Downloading in background...");
-        startDownload(ctx, p, release);
-    }
 
-    /**
-     * Version check without version numbers: a release is "new" when its APK was uploaded after
-     * the installed app was installed/updated. After an update done by this class the upload
-     * time of that APK is stored, so a wrong phone clock cannot cause an update loop.
-     */
-    private static long getInstalledThreshold(Context ctx, SharedPreferences p) {
-        long installedPub = p.getLong(K_INSTALLED_PUB, 0);
-        long lastUpdate = 0;
-        try {
-            lastUpdate = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).lastUpdateTime;
-        } catch (Exception ignored) { }
-        return Math.max(installedPub, lastUpdate);
+        String apkUrl = findApkUrl(latest);
+        if (apkUrl == null) {
+            status(ctx, "Update " + latest + " found, but the APK is missing. Upload it as "
+                    + APK_NAMES[0]);
+            return;
+        }
+        status(ctx, "Update found: " + latest + ". Downloading in background...");
+        startDownload(ctx, p, latest, apkUrl);
     }
 
     /** If an update was started earlier, check whether it really got installed. */
     private static void resolvePendingInstall(Context ctx, SharedPreferences p) {
-        long pendingPub = p.getLong(K_PENDING_PUB, 0);
-        if (pendingPub <= 0) return;
+        String pendingTag = p.getString(K_PENDING_TAG, "");
+        if (pendingTag.isEmpty()) return;
         long started = p.getLong(K_PENDING_START, 0);
         long lastUpdate = 0;
         try {
@@ -249,28 +254,90 @@ public final class AppUpdater {
 
         SharedPreferences.Editor e = p.edit();
         if (lastUpdate >= started) {
-            Log.i(TAG, "Update installed successfully");
-            e.putLong(K_INSTALLED_PUB, pendingPub);
+            Log.i(TAG, "Update " + pendingTag + " installed successfully");
+            e.putString(K_INSTALLED_TAG, pendingTag);
             deleteApk(ctx);
-            e.remove(K_DL_ID).remove(K_DL_PUB).remove(K_DL_TAG).remove(K_DL_DONE);
+            e.remove(K_DL_ID).remove(K_DL_TAG).remove(K_DL_DONE);
         }
-        e.remove(K_PENDING_PUB).remove(K_PENDING_START).apply();
+        e.remove(K_PENDING_TAG).remove(K_PENDING_START).apply();
     }
 
-    // ================================================================== GitHub
+    // ================================================================== version compare
 
-    /** Short text that explains why the last GitHub request failed (shown in the status message). */
-    private static volatile String sLastError = "unknown error";
-    /** true when the last failure was a network problem, so trying again can help. */
-    private static volatile boolean sNetworkError = false;
+    /** true when version a is higher than version b ("v1.0.4" is higher than "v1.0.3"). */
+    private static boolean isNewer(String a, String b) {
+        if (a == null || a.isEmpty() || b == null || b.isEmpty()) return false;
+        int[] x = parseVersion(a);
+        int[] y = parseVersion(b);
+        int length = Math.max(x.length, y.length);
+        for (int i = 0; i < length; i++) {
+            int xi = i < x.length ? x[i] : 0;
+            int yi = i < y.length ? y[i] : 0;
+            if (xi != yi) return xi > yi;
+        }
+        return false;
+    }
 
-    /** Reads the newest release from GitHub. Tries twice when the network is unstable. */
-    private static ReleaseInfo fetchLatestRelease() {
-        for (int attempt = 1; attempt <= 2; attempt++) {
-            ReleaseInfo info = fetchLatestReleaseOnce();
-            if (info != null || !sNetworkError) return info;
+    /** "v1.0.3-beta" -> [1, 0, 3]. Only the numbers are used. */
+    private static int[] parseVersion(String version) {
+        String[] parts = version.replaceAll("[^0-9]+", " ").trim().split(" ");
+        int[] numbers = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
             try {
-                Thread.sleep(1500);
+                numbers[i] = parts[i].isEmpty() ? 0 : Integer.parseInt(parts[i]);
+            } catch (NumberFormatException e) {
+                numbers[i] = 0;
+            }
+        }
+        return numbers;
+    }
+
+    // ================================================================== GitHub (no API)
+
+    /** Reads the newest release tag from the redirect of /releases/latest. Tries twice. */
+    private static String fetchLatestTag() {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            sLastError = "unknown error";
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("https://github.com/" + GITHUB_OWNER + "/" + GITHUB_REPO + "/releases/latest");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false); // the redirect address is what we need
+                conn.setUseCaches(false);
+                conn.setConnectTimeout(HTTP_TIMEOUT_MS);
+                conn.setReadTimeout(HTTP_TIMEOUT_MS);
+                conn.setRequestProperty("User-Agent", "Supersonic-Client-Updater");
+
+                int code = conn.getResponseCode();
+                String location = conn.getHeaderField("Location");
+                if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) && location != null) {
+                    String marker = "/releases/tag/";
+                    int index = location.indexOf(marker);
+                    if (index >= 0) {
+                        String tag = location.substring(index + marker.length());
+                        int cut = tag.indexOf('?');
+                        if (cut >= 0) tag = tag.substring(0, cut);
+                        tag = URLDecoder.decode(tag, "UTF-8");
+                        if (!tag.isEmpty()) return tag;
+                    }
+                    sLastError = "this repository has no release yet";
+                } else if (code == 404) {
+                    sLastError = "HTTP 404, repository not found or it is private (it must be public)";
+                } else {
+                    sLastError = "HTTP " + code;
+                }
+                return null; // an answer was received, retrying will not change it
+            } catch (IOException e) {
+                sLastError = describeError(e);
+                Log.w(TAG, "Could not reach GitHub", e);
+            } catch (Throwable t) {
+                sLastError = describeError(t);
+                return null;
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            try {
+                Thread.sleep(1500); // network problem: wait a little and try again
             } catch (InterruptedException e) {
                 return null;
             }
@@ -278,84 +345,35 @@ public final class AppUpdater {
         return null;
     }
 
-    private static ReleaseInfo fetchLatestReleaseOnce() {
-        sNetworkError = false;
-        sLastError = "unknown error";
+    /** Returns the download link of the APK of a release, or null when the APK is not there. */
+    private static String findApkUrl(String tag) {
+        for (String name : APK_NAMES) {
+            String url = "https://github.com/" + GITHUB_OWNER + "/" + GITHUB_REPO
+                    + "/releases/download/" + Uri.encode(tag) + "/" + Uri.encode(name);
+            if (urlExists(url)) return url;
+        }
+        return null;
+    }
+
+    /** Asks only for the first byte, so nothing big is downloaded. */
+    private static boolean urlExists(String address) {
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("https://api.github.com/repos/" + GITHUB_OWNER + "/" + GITHUB_REPO
-                    + "/releases?per_page=10");
-            conn = (HttpURLConnection) url.openConnection();
+            conn = (HttpURLConnection) new URL(address).openConnection();
+            conn.setInstanceFollowRedirects(true);
             conn.setUseCaches(false);
             conn.setConnectTimeout(HTTP_TIMEOUT_MS);
             conn.setReadTimeout(HTTP_TIMEOUT_MS);
-            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            conn.setRequestProperty("Range", "bytes=0-0");
             conn.setRequestProperty("User-Agent", "Supersonic-Client-Updater");
-
             int code = conn.getResponseCode();
-            if (code != 200) {
-                String remaining = conn.getHeaderField("X-RateLimit-Remaining");
-                if (code == 403 && "0".equals(remaining)) {
-                    sLastError = "HTTP 403, GitHub rate limit reached. Try again later";
-                } else if (code == 404) {
-                    sLastError = "HTTP 404, repository not found or it is private (it must be public)";
-                } else {
-                    sLastError = "HTTP " + code;
-                }
-                Log.w(TAG, "GitHub answered with " + sLastError);
-                return null;
-            }
-
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            try (InputStream in = conn.getInputStream()) {
-                byte[] buffer = new byte[8192];
-                int n;
-                while ((n = in.read(buffer)) > 0) {
-                    out.write(buffer, 0, n);
-                    if (out.size() > 4 * 1024 * 1024) {
-                        sLastError = "GitHub answer is too big";
-                        return null;
-                    }
-                }
-            }
-
-            JSONArray releases = new JSONArray(out.toString("UTF-8"));
-            SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
-            format.setTimeZone(TimeZone.getTimeZone("UTC"));
-
-            // GitHub returns the newest release first.
-            for (int i = 0; i < releases.length(); i++) {
-                JSONObject release = releases.getJSONObject(i);
-                if (release.optBoolean("draft", false)) continue;
-                if (release.optBoolean("prerelease", false) && !INCLUDE_PRERELEASES) continue;
-
-                JSONObject asset = pickApkAsset(release.optJSONArray("assets"));
-                String published = release.optString("published_at", "");
-                if (asset == null || published.isEmpty()) continue;
-
-                // The APK upload time decides "newer". A release can be created long before its APK
-                // is uploaded, so the release publish time alone is not reliable.
-                String uploaded = asset.optString("updated_at", "");
-                if (uploaded.isEmpty()) uploaded = asset.optString("created_at", published);
-
-                ReleaseInfo info = new ReleaseInfo();
-                info.tag = release.optString("tag_name", "?");
-                info.apkUrl = asset.optString("browser_download_url", "");
-                info.publishedAtMs = format.parse(uploaded).getTime();
-                return info;
-            }
-            sLastError = "no .apk file found in the latest " + releases.length() + " releases";
-        } catch (java.io.IOException e) {
-            sNetworkError = true;
-            sLastError = describeError(e);
-            Log.w(TAG, "Could not reach GitHub", e);
+            return code == 200 || code == 206;
         } catch (Throwable t) {
-            sLastError = describeError(t);
-            Log.w(TAG, "Could not read GitHub releases", t);
+            Log.w(TAG, "Could not check " + address, t);
+            return false;
         } finally {
             if (conn != null) conn.disconnect();
         }
-        return null;
     }
 
     private static String describeError(Throwable t) {
@@ -363,34 +381,18 @@ public final class AppUpdater {
         return t.getClass().getSimpleName() + (message == null ? "" : ": " + message);
     }
 
-    private static JSONObject pickApkAsset(JSONArray assets) {
-        if (assets == null) return null;
-        JSONObject fallback = null;
-        for (int i = 0; i < assets.length(); i++) {
-            JSONObject asset = assets.optJSONObject(i);
-            if (asset == null) continue;
-            String name = asset.optString("name", "");
-            String url = asset.optString("browser_download_url", "");
-            String lower = name.toLowerCase(Locale.ROOT);
-            if (!lower.endsWith(".apk") || url.isEmpty()) continue;
-            if (name.equalsIgnoreCase(PREFERRED_APK_NAME)) return asset;
-            if (fallback == null && !lower.contains("noruntime")) fallback = asset;
-        }
-        return fallback;
-    }
-
     // ================================================================== download
 
-    private static void startDownload(Context ctx, SharedPreferences p, ReleaseInfo release) {
+    private static void startDownload(Context ctx, SharedPreferences p, String tag, String apkUrl) {
         File apk = getApkFile(ctx);
         DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
         if (apk == null || dm == null) return;
 
         clearDownload(ctx, p); // remove an older download first
 
-        DownloadManager.Request request = new DownloadManager.Request(Uri.parse(release.apkUrl));
+        DownloadManager.Request request = new DownloadManager.Request(Uri.parse(apkUrl));
         request.setTitle("Supersonic Client update");
-        request.setDescription(release.tag);
+        request.setDescription(tag);
         request.setMimeType("application/vnd.android.package-archive");
         request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE);
         request.setAllowedOverRoaming(false);
@@ -400,19 +402,18 @@ public final class AppUpdater {
         long id = dm.enqueue(request);
         p.edit()
                 .putLong(K_DL_ID, id)
-                .putLong(K_DL_PUB, release.publishedAtMs)
-                .putString(K_DL_TAG, release.tag)
+                .putString(K_DL_TAG, tag)
                 .putBoolean(K_DL_DONE, false)
                 .apply();
-        Log.i(TAG, "Started download of " + release.tag + " (id " + id + ")");
+        Log.i(TAG, "Started download of " + tag + " (id " + id + ")");
     }
 
-    private static int getDownloadStatus(Context ctx, long id) {
+    private static int getDownloadInt(Context ctx, long id, String column) {
         DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
-        if (dm == null) return DownloadManager.STATUS_FAILED;
+        if (dm == null) return -1;
         try (Cursor c = dm.query(new DownloadManager.Query().setFilterById(id))) {
             if (c != null && c.moveToFirst()) {
-                return c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                return c.getInt(c.getColumnIndexOrThrow(column));
             }
         } catch (Throwable ignored) { }
         return DownloadManager.STATUS_FAILED;
@@ -420,7 +421,7 @@ public final class AppUpdater {
 
     private static boolean isDownloadActive(Context ctx, long id) {
         if (id < 0) return false;
-        int status = getDownloadStatus(ctx, id);
+        int status = getDownloadInt(ctx, id, DownloadManager.COLUMN_STATUS);
         return status == DownloadManager.STATUS_PENDING
                 || status == DownloadManager.STATUS_RUNNING
                 || status == DownloadManager.STATUS_PAUSED;
@@ -435,7 +436,7 @@ public final class AppUpdater {
             } catch (Throwable ignored) { }
         }
         deleteApk(ctx);
-        p.edit().remove(K_DL_ID).remove(K_DL_PUB).remove(K_DL_TAG).remove(K_DL_DONE).apply();
+        p.edit().remove(K_DL_ID).remove(K_DL_TAG).remove(K_DL_DONE).apply();
     }
 
     private static File getApkFile(Context ctx) {
@@ -451,14 +452,14 @@ public final class AppUpdater {
             apk.delete();
     }
 
-    private static void markFailed(Context ctx, SharedPreferences p, long publishedAt) {
-        p.edit().putLong(K_FAILED_PUB, publishedAt).apply();
+    private static void markFailed(Context ctx, SharedPreferences p, String tag) {
+        p.edit().putString(K_FAILED_TAG, tag).apply();
         clearDownload(ctx, p);
     }
 
     // ================================================================== install
 
-    private static synchronized void installDownloadedApk(Context ctx, SharedPreferences p, long publishedAt) {
+    private static synchronized void installDownloadedApk(Context ctx, SharedPreferences p, String tag) {
         File apk = getApkFile(ctx);
         if (apk == null || !apk.exists()) {
             clearDownload(ctx, p);
@@ -478,7 +479,7 @@ public final class AppUpdater {
             Log.w(TAG, "APK package " + archive.packageName + " does not match " + ctx.getPackageName());
             status(ctx, "Update skipped: APK package is " + archive.packageName
                     + " but this app is " + ctx.getPackageName());
-            markFailed(ctx, p, publishedAt);
+            markFailed(ctx, p, tag);
             return;
         }
         try {
@@ -487,7 +488,7 @@ public final class AppUpdater {
                 Log.w(TAG, "Release APK is older than the installed app (downgrade), skipping");
                 status(ctx, "Update skipped: release APK version code " + getVersionCode(archive)
                         + " is lower than installed " + getVersionCode(current));
-                markFailed(ctx, p, publishedAt);
+                markFailed(ctx, p, tag);
                 return;
             }
         } catch (PackageManager.NameNotFoundException e) {
@@ -534,7 +535,7 @@ public final class AppUpdater {
                 PendingIntent pending = PendingIntent.getBroadcast(ctx, sessionId, resultIntent, flags);
 
                 p.edit()
-                        .putLong(K_PENDING_PUB, publishedAt)
+                        .putString(K_PENDING_TAG, tag)
                         .putLong(K_PENDING_START, System.currentTimeMillis())
                         .apply();
                 session.commit(pending.getIntentSender());
@@ -543,7 +544,7 @@ public final class AppUpdater {
         } catch (Throwable t) {
             Log.e(TAG, "Could not install the update", t);
             status(ctx, "Update install error: " + t);
-            p.edit().remove(K_PENDING_PUB).remove(K_PENDING_START).apply();
+            p.edit().remove(K_PENDING_TAG).remove(K_PENDING_START).apply();
             if (sessionId != -1) {
                 try { installer.abandonSession(sessionId); } catch (Throwable ignored) { }
             }
@@ -638,10 +639,6 @@ public final class AppUpdater {
     private static void status(Context ctx, String text) {
         Log.i(TAG, text);
         if (SHOW_STATUS_TOASTS) showToast(ctx, text);
-    }
-
-    private static String formatTime(long ms) {
-        return new SimpleDateFormat("dd MMM HH:mm", Locale.US).format(new java.util.Date(ms));
     }
 
     private static void showToast(final Context ctx, final String text) {
