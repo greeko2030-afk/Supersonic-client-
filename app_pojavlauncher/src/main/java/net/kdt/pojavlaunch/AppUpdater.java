@@ -201,7 +201,7 @@ public final class AppUpdater {
 
         ReleaseInfo release = fetchLatestRelease();
         if (release == null) {
-            status(ctx, "Update check: could not read GitHub releases");
+            status(ctx, "Update check failed: " + sLastError);
             return;
         }
         Log.i(TAG, "Latest release: " + release.tag + " apkUploaded=" + release.publishedAtMs
@@ -259,18 +259,50 @@ public final class AppUpdater {
 
     // ================================================================== GitHub
 
+    /** Short text that explains why the last GitHub request failed (shown in the status message). */
+    private static volatile String sLastError = "unknown error";
+    /** true when the last failure was a network problem, so trying again can help. */
+    private static volatile boolean sNetworkError = false;
+
+    /** Reads the newest release from GitHub. Tries twice when the network is unstable. */
     private static ReleaseInfo fetchLatestRelease() {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            ReleaseInfo info = fetchLatestReleaseOnce();
+            if (info != null || !sNetworkError) return info;
+            try {
+                Thread.sleep(1500);
+            } catch (InterruptedException e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static ReleaseInfo fetchLatestReleaseOnce() {
+        sNetworkError = false;
+        sLastError = "unknown error";
         HttpURLConnection conn = null;
         try {
             URL url = new URL("https://api.github.com/repos/" + GITHUB_OWNER + "/" + GITHUB_REPO
                     + "/releases?per_page=10");
             conn = (HttpURLConnection) url.openConnection();
+            conn.setUseCaches(false);
             conn.setConnectTimeout(HTTP_TIMEOUT_MS);
             conn.setReadTimeout(HTTP_TIMEOUT_MS);
             conn.setRequestProperty("Accept", "application/vnd.github+json");
             conn.setRequestProperty("User-Agent", "Supersonic-Client-Updater");
-            if (conn.getResponseCode() != 200) {
-                Log.w(TAG, "GitHub answered with HTTP " + conn.getResponseCode());
+
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                String remaining = conn.getHeaderField("X-RateLimit-Remaining");
+                if (code == 403 && "0".equals(remaining)) {
+                    sLastError = "HTTP 403, GitHub rate limit reached. Try again later";
+                } else if (code == 404) {
+                    sLastError = "HTTP 404, repository not found or it is private (it must be public)";
+                } else {
+                    sLastError = "HTTP " + code;
+                }
+                Log.w(TAG, "GitHub answered with " + sLastError);
                 return null;
             }
 
@@ -280,7 +312,10 @@ public final class AppUpdater {
                 int n;
                 while ((n = in.read(buffer)) > 0) {
                     out.write(buffer, 0, n);
-                    if (out.size() > 4 * 1024 * 1024) return null; // unexpectedly big answer
+                    if (out.size() > 4 * 1024 * 1024) {
+                        sLastError = "GitHub answer is too big";
+                        return null;
+                    }
                 }
             }
 
@@ -309,12 +344,23 @@ public final class AppUpdater {
                 info.publishedAtMs = format.parse(uploaded).getTime();
                 return info;
             }
+            sLastError = "no .apk file found in the latest " + releases.length() + " releases";
+        } catch (java.io.IOException e) {
+            sNetworkError = true;
+            sLastError = describeError(e);
+            Log.w(TAG, "Could not reach GitHub", e);
         } catch (Throwable t) {
+            sLastError = describeError(t);
             Log.w(TAG, "Could not read GitHub releases", t);
         } finally {
             if (conn != null) conn.disconnect();
         }
         return null;
+    }
+
+    private static String describeError(Throwable t) {
+        String message = t.getMessage();
+        return t.getClass().getSimpleName() + (message == null ? "" : ": " + message);
     }
 
     private static JSONObject pickApkAsset(JSONArray assets) {
