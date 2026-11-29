@@ -71,6 +71,9 @@ public final class AppUpdater {
     /** true: download only on Wi-Fi (the APK is big, so this can save mobile data). */
     private static final boolean WIFI_ONLY = false;
 
+    /** true: shows short messages about what the updater is doing. Set to false when all works. */
+    private static final boolean SHOW_STATUS_TOASTS = true;
+
     private static final int HTTP_TIMEOUT_MS = 10000;
     private static final long CHECK_THROTTLE_MS = 60 * 1000L; // do not call GitHub more than once a minute
 
@@ -129,9 +132,11 @@ public final class AppUpdater {
             p.edit().putBoolean(K_DL_DONE, true).apply();
             long pub = p.getLong(K_DL_PUB, 0);
             Log.i(TAG, "Download finished, installing " + p.getString(K_DL_TAG, "?"));
+            status(context, "Update downloaded, installing...");
             installDownloadedApk(context, p, pub);
         } else {
             Log.w(TAG, "Download failed, status=" + status);
+            status(context, "Update download failed");
             clearDownload(context, p);
         }
     }
@@ -195,11 +200,18 @@ public final class AppUpdater {
         p.edit().putLong(K_LAST_CHECK, now).apply();
 
         ReleaseInfo release = fetchLatestRelease();
-        if (release == null) return;
-        Log.i(TAG, "Latest release: " + release.tag + " published=" + release.publishedAtMs
+        if (release == null) {
+            status(ctx, "Update check: could not read GitHub releases");
+            return;
+        }
+        Log.i(TAG, "Latest release: " + release.tag + " apkUploaded=" + release.publishedAtMs
                 + " installedThreshold=" + threshold);
 
-        if (release.publishedAtMs <= threshold) return;   // already up to date
+        if (release.publishedAtMs <= threshold) {         // already up to date
+            status(ctx, "No update. GitHub APK (" + release.tag + "): " + formatTime(release.publishedAtMs)
+                    + ", installed app: " + formatTime(threshold));
+            return;
+        }
         if (release.publishedAtMs == failed) return;      // this release cannot be installed
 
         // 3) Do nothing if this release is already downloading or downloaded.
@@ -207,13 +219,14 @@ public final class AppUpdater {
                 && (p.getBoolean(K_DL_DONE, false) || isDownloadActive(ctx, p.getLong(K_DL_ID, -1)))) {
             return;
         }
+        status(ctx, "Update found: " + release.tag + ". Downloading in background...");
         startDownload(ctx, p, release);
     }
 
     /**
-     * Version check without version numbers: a release is "new" when it was published after the
-     * installed app was installed/updated. After an update done by this class the GitHub publish
-     * time of that release is stored, so a wrong phone clock cannot cause an update loop.
+     * Version check without version numbers: a release is "new" when its APK was uploaded after
+     * the installed app was installed/updated. After an update done by this class the upload
+     * time of that APK is stored, so a wrong phone clock cannot cause an update loop.
      */
     private static long getInstalledThreshold(Context ctx, SharedPreferences p) {
         long installedPub = p.getLong(K_INSTALLED_PUB, 0);
@@ -281,14 +294,19 @@ public final class AppUpdater {
                 if (release.optBoolean("draft", false)) continue;
                 if (release.optBoolean("prerelease", false) && !INCLUDE_PRERELEASES) continue;
 
-                String apkUrl = pickApkUrl(release.optJSONArray("assets"));
+                JSONObject asset = pickApkAsset(release.optJSONArray("assets"));
                 String published = release.optString("published_at", "");
-                if (apkUrl == null || published.isEmpty()) continue;
+                if (asset == null || published.isEmpty()) continue;
+
+                // The APK upload time decides "newer". A release can be created long before its APK
+                // is uploaded, so the release publish time alone is not reliable.
+                String uploaded = asset.optString("updated_at", "");
+                if (uploaded.isEmpty()) uploaded = asset.optString("created_at", published);
 
                 ReleaseInfo info = new ReleaseInfo();
                 info.tag = release.optString("tag_name", "?");
-                info.apkUrl = apkUrl;
-                info.publishedAtMs = format.parse(published).getTime();
+                info.apkUrl = asset.optString("browser_download_url", "");
+                info.publishedAtMs = format.parse(uploaded).getTime();
                 return info;
             }
         } catch (Throwable t) {
@@ -299,17 +317,18 @@ public final class AppUpdater {
         return null;
     }
 
-    private static String pickApkUrl(JSONArray assets) {
+    private static JSONObject pickApkAsset(JSONArray assets) {
         if (assets == null) return null;
-        String fallback = null;
+        JSONObject fallback = null;
         for (int i = 0; i < assets.length(); i++) {
             JSONObject asset = assets.optJSONObject(i);
             if (asset == null) continue;
             String name = asset.optString("name", "");
             String url = asset.optString("browser_download_url", "");
-            if (!name.toLowerCase(Locale.ROOT).endsWith(".apk") || url.isEmpty()) continue;
-            if (name.equals(PREFERRED_APK_NAME)) return url;
-            if (fallback == null && !name.toLowerCase(Locale.ROOT).contains("noruntime")) fallback = url;
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (!lower.endsWith(".apk") || url.isEmpty()) continue;
+            if (name.equalsIgnoreCase(PREFERRED_APK_NAME)) return asset;
+            if (fallback == null && !lower.contains("noruntime")) fallback = asset;
         }
         return fallback;
     }
@@ -405,11 +424,14 @@ public final class AppUpdater {
         PackageInfo archive = pm.getPackageArchiveInfo(apk.getAbsolutePath(), 0);
         if (archive == null) {
             Log.w(TAG, "Downloaded file is not a valid APK");
+            status(ctx, "Update skipped: downloaded file is not a valid APK");
             clearDownload(ctx, p);
             return;
         }
         if (!ctx.getPackageName().equals(archive.packageName)) {
             Log.w(TAG, "APK package " + archive.packageName + " does not match " + ctx.getPackageName());
+            status(ctx, "Update skipped: APK package is " + archive.packageName
+                    + " but this app is " + ctx.getPackageName());
             markFailed(ctx, p, publishedAt);
             return;
         }
@@ -417,6 +439,8 @@ public final class AppUpdater {
             PackageInfo current = pm.getPackageInfo(ctx.getPackageName(), 0);
             if (getVersionCode(archive) < getVersionCode(current)) {
                 Log.w(TAG, "Release APK is older than the installed app (downgrade), skipping");
+                status(ctx, "Update skipped: release APK version code " + getVersionCode(archive)
+                        + " is lower than installed " + getVersionCode(current));
                 markFailed(ctx, p, publishedAt);
                 return;
             }
@@ -472,6 +496,7 @@ public final class AppUpdater {
             }
         } catch (Throwable t) {
             Log.e(TAG, "Could not install the update", t);
+            status(ctx, "Update install error: " + t);
             p.edit().remove(K_PENDING_PUB).remove(K_PENDING_START).apply();
             if (sessionId != -1) {
                 try { installer.abandonSession(sessionId); } catch (Throwable ignored) { }
@@ -561,6 +586,16 @@ public final class AppUpdater {
         } catch (Throwable t) {
             Log.w(TAG, "Could not show the update notification", t);
         }
+    }
+
+    /** Short status message (only when SHOW_STATUS_TOASTS is true). */
+    private static void status(Context ctx, String text) {
+        Log.i(TAG, text);
+        if (SHOW_STATUS_TOASTS) showToast(ctx, text);
+    }
+
+    private static String formatTime(long ms) {
+        return new SimpleDateFormat("dd MMM HH:mm", Locale.US).format(new java.util.Date(ms));
     }
 
     private static void showToast(final Context ctx, final String text) {
