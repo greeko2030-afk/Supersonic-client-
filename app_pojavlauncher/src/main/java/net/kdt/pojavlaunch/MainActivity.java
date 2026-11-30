@@ -386,6 +386,10 @@ public class MainActivity extends BaseActivity implements ControlButtonMenuListe
 
     /** Checks if the mods folder has an enabled Sodium (or a Sodium based mod). */
     private static boolean hasSodiumMod(File gameDir) {
+        for(String shared : net.kdt.pojavlaunch.supersonic.SharedModLibrary.enabledSharedNames(new File(gameDir, "mods"))) {
+            String lower = shared.toLowerCase();
+            if(lower.contains("sodium") || lower.contains("embeddium") || lower.contains("rubidium")) return true;
+        }
         File[] mods = new File(gameDir, "mods").listFiles(file -> file.isFile() && file.getName().endsWith(".jar"));
         if(mods == null) return false;
         for(File mod : mods) {

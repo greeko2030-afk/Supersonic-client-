@@ -221,6 +221,10 @@ public final class Tools {
      */
     private static boolean hasSodium(File gameDir) {
         File modsDir = new File(gameDir, "mods");
+        for(String shared : net.kdt.pojavlaunch.supersonic.SharedModLibrary.enabledSharedNames(modsDir)) {
+            String lower = shared.toLowerCase();
+            if(lower.contains("sodium") || lower.contains("embeddium") || lower.contains("rubidium")) return true;
+        }
         File[] mods = modsDir.listFiles(file -> file.isFile() && file.getName().endsWith(".jar"));
         if(mods == null) return false;
         for(File file : mods) {
@@ -356,6 +360,8 @@ public final class Tools {
         }
 
         javaArgList.addAll(Arrays.asList(getMinecraftJVMArgs(versionId, gamedir)));
+        // Low storage footprint: Fabric loads the shared mods (shortcuts) of this instance from the shared library
+        javaArgList.addAll(net.kdt.pojavlaunch.supersonic.SharedModLibrary.launchJvmArgs(gamedir));
         javaArgList.add("-cp");
         javaArgList.add(launchClassPath + ":" + getLWJGL3ClassPath());
 
