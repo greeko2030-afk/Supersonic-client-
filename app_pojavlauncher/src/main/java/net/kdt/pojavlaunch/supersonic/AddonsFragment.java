@@ -185,7 +185,8 @@ public class AddonsFragment extends BaseListFragment {
                 RowAdapter.Row row = new RowAdapter.Row();
                 row.id = item.projectId != null ? item.projectId : item.file.getName();
                 row.title = item.title;
-                row.subtitle = item.file.getName();
+                row.subtitle = item.shared ? item.file.getName().replace(".link", "") + "  •  shared"
+                        : item.file.getName();
                 row.iconUrl = item.iconUrl;
                 row.iconRes = R.drawable.ic_nav_addons;
                 row.badge = item.disabled ? "Disabled" : "✓ Enabled";
@@ -231,7 +232,8 @@ public class AddonsFragment extends BaseListFragment {
         runBg(() -> {
             String message;
             try {
-                int count = ModrinthClient.install(hit.projectId, shaders, profile, installedIds, new HashSet<>(), 0);
+                int count = ModrinthClient.install(hit.projectId, shaders, profile, installedIds, new HashSet<>(), 0,
+                        SharedModLibrary.isEnabled());
                 message = count > 0 ? hit.title + " installed" + (count > 1 ? " (+" + (count - 1) + " required)" : "")
                         : hit.title + " is already installed";
             } catch (IOException e) {

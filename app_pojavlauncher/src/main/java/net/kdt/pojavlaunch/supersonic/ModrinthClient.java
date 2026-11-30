@@ -58,6 +58,8 @@ public final class ModrinthClient {
         public String sha1;
         public String projectId, slug, title, iconUrl, versionId;
         public boolean disabled;
+        /** true when this mod is a shortcut to the shared library (Low storage footprint) */
+        public boolean shared;
     }
 
     public static class VersionInfo {
@@ -249,6 +251,18 @@ public final class ModrinthClient {
      */
     public static int install(String project, boolean shader, SupersonicProfile profile,
                               Set<String> installedProjectIds, Set<String> visited, int depth) throws IOException {
+        return install(project, shader, profile, installedProjectIds, visited, depth, false);
+    }
+
+    /**
+     * Same as above. With share = true the mods go through the shared library (Low storage
+     * footprint): a jar that is already in the library is not downloaded again, and the instance
+     * gets a shortcut instead of its own copy. Shader packs are never shared.
+     * When sharing is not possible in this instance, the normal copy is made.
+     */
+    public static int install(String project, boolean shader, SupersonicProfile profile,
+                              Set<String> installedProjectIds, Set<String> visited, int depth,
+                              boolean share) throws IOException {
         if (depth > 3 || !visited.add(project)) return 0;
         String loader = shader ? null : profile.loader;
         VersionInfo version = latestVersion(project, loader, profile.mcVersion);
@@ -258,7 +272,7 @@ public final class ModrinthClient {
         }
         if (version.projectId != null && installedProjectIds.contains(version.projectId)) {
             // Already installed. Sodium still needs Podium, so make sure that it is there
-            return installPodiumForSodium(version.projectId, shader, profile, installedProjectIds, visited, depth);
+            return installPodiumForSodium(version.projectId, shader, profile, installedProjectIds, visited, depth, share);
         }
 
         int downloaded = 0;
@@ -266,7 +280,7 @@ public final class ModrinthClient {
             for (String dependency : version.requiredProjects) {
                 if (installedProjectIds.contains(dependency)) continue;
                 try {
-                    downloaded += install(dependency, false, profile, installedProjectIds, visited, depth + 1);
+                    downloaded += install(dependency, false, profile, installedProjectIds, visited, depth + 1, share);
                 } catch (IOException ignored) {
                     // A missing dependency should not block the main download
                 }
@@ -275,16 +289,23 @@ public final class ModrinthClient {
 
         File dir = shader ? profile.shadersDir() : profile.modsDir();
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create " + dir);
-        File target = new File(dir, version.fileName);
-        DownloadUtils.downloadFile(version.fileUrl, target);
-        if (version.sha1 != null && !Tools.compareSHA1(target, version.sha1)) {
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
-            throw new IOException("Downloaded file is corrupted, please try again");
+        boolean allowShortcut = SupersonicProfile.LOADER_FABRIC.equals(profile.loader);
+        if (share && !shader && SharedModLibrary.isEnabled()
+                && !SharedModLibrary.isManagedByLauncher(version.fileName)
+                && SharedModLibrary.probeMode(dir, allowShortcut) != SharedModLibrary.Mode.COPY) {
+            installShared(dir, version, allowShortcut, false);
+        } else {
+            File target = new File(dir, version.fileName);
+            DownloadUtils.downloadFile(version.fileUrl, target);
+            if (version.sha1 != null && !Tools.compareSHA1(target, version.sha1)) {
+                //noinspection ResultOfMethodCallIgnored
+                target.delete();
+                throw new IOException("Downloaded file is corrupted, please try again");
+            }
         }
         if (version.projectId != null) installedProjectIds.add(version.projectId);
         downloaded++;
-        downloaded += installPodiumForSodium(version.projectId, shader, profile, installedProjectIds, visited, depth);
+        downloaded += installPodiumForSodium(version.projectId, shader, profile, installedProjectIds, visited, depth, share);
         return downloaded;
     }
 
@@ -295,13 +316,38 @@ public final class ModrinthClient {
      * @return the number of files that were downloaded
      */
     private static int installPodiumForSodium(@Nullable String projectId, boolean shader, SupersonicProfile profile,
-                                              Set<String> installedProjectIds, Set<String> visited, int depth) {
+                                              Set<String> installedProjectIds, Set<String> visited, int depth,
+                                              boolean share) {
         if (shader || !SODIUM_ID.equals(projectId) || installedProjectIds.contains(PODIUM_ID)) return 0;
         try {
-            return install(PODIUM_ID, false, profile, installedProjectIds, visited, depth + 1);
+            return install(PODIUM_ID, false, profile, installedProjectIds, visited, depth + 1, share);
         } catch (IOException ignored) {
             return 0;
         }
+    }
+
+    /**
+     * Puts a mod into an instance through the shared library: the jar is downloaded only when the
+     * library does not have it yet, and the instance gets a link or shortcut instead of a copy.
+     *
+     * @return the file that was created in the mods folder
+     */
+    private static File installShared(File dir, VersionInfo version, boolean allowShortcut,
+                                      boolean disabled) throws IOException {
+        File shared = SharedModLibrary.findInLibrary(version.sha1);
+        if (shared == null) {
+            File libraryDir = SharedModLibrary.libraryDir();
+            if (!libraryDir.isDirectory() && !libraryDir.mkdirs()) throw new IOException("Cannot create " + libraryDir);
+            File temp = new File(libraryDir, ".download-" + System.nanoTime() + ".part");
+            DownloadUtils.downloadFile(version.fileUrl, temp);
+            if (version.sha1 != null && !Tools.compareSHA1(temp, version.sha1)) {
+                //noinspection ResultOfMethodCallIgnored
+                temp.delete();
+                throw new IOException("Downloaded file is corrupted, please try again");
+            }
+            shared = SharedModLibrary.adoptDownloaded(temp, version.sha1);
+        }
+        return SharedModLibrary.place(shared, dir, version.fileName, allowShortcut, disabled);
     }
 
     // ---------------------------------------------------------------- installed mods
@@ -323,7 +369,8 @@ public final class ModrinthClient {
     /** Lists .jar / .jar.disabled files and identifies them on Modrinth by hash (best effort, works offline too). */
     public static List<Installed> scanInstalled(File dir) {
         List<Installed> result = new ArrayList<>();
-        File[] files = dir.listFiles((d, name) -> name.endsWith(".jar") || name.endsWith(".jar.disabled"));
+        File[] files = dir.listFiles((d, name) -> name.endsWith(".jar") || name.endsWith(".jar.disabled")
+                || SharedModLibrary.isShortcutName(name));
         if (files == null || files.length == 0) return result;
 
         Map<String, Installed> byHash = new HashMap<>();
@@ -331,10 +378,11 @@ public final class ModrinthClient {
             Installed installed = new Installed();
             installed.file = file;
             installed.disabled = file.getName().endsWith(".disabled");
-            installed.title = file.getName().replace(".jar.disabled", "").replace(".jar", "");
+            installed.shared = SharedModLibrary.isShortcutName(file.getName());
+            installed.title = SharedModLibrary.modFileName(file.getName()).replace(".jar", "");
             try {
-                installed.sha1 = sha1(file);
-                byHash.put(installed.sha1, installed);
+                installed.sha1 = installed.shared ? SharedModLibrary.shortcutSha1(file) : sha1(file);
+                if (installed.sha1 != null) byHash.put(installed.sha1, installed);
             } catch (IOException ignored) { }
             result.add(installed);
         }
@@ -383,8 +431,7 @@ public final class ModrinthClient {
     /** Enables or disables a mod by renaming it (.jar <-> .jar.disabled). */
     public static boolean setEnabled(Installed installed, boolean enabled) {
         String name = installed.file.getName();
-        String newName = enabled ? name.replace(".jar.disabled", ".jar")
-                : (name.endsWith(".jar") ? name + ".disabled" : name);
+        String newName = SharedModLibrary.toggledName(name, enabled);
         File target = new File(installed.file.getParentFile(), newName);
         if (target.equals(installed.file)) return true;
         boolean ok = installed.file.renameTo(target);
@@ -422,6 +469,16 @@ public final class ModrinthClient {
             if (entry.getKey().equalsIgnoreCase(version.sha1)) continue; // already newest
 
             Installed old = entry.getValue();
+            if (old.shared) {
+                // A shared mod: the new version goes to the shared library and replaces the shortcut
+                File placed = installShared(old.file.getParentFile(), version, true, old.disabled);
+                if (!placed.equals(old.file)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    old.file.delete();
+                }
+                updated++;
+                continue;
+            }
             String fileName = old.disabled ? version.fileName + ".disabled" : version.fileName;
             File target = new File(old.file.getParentFile(), fileName);
             DownloadUtils.downloadFile(version.fileUrl, target);
@@ -442,8 +499,10 @@ public final class ModrinthClient {
         for (Installed item : installed) if (PODIUM_ID.equals(item.projectId)) hasPodium = true;
         if (!hasPodium) {
             Set<String> ids = projectIds(installed);
+            boolean anyShared = false;
+            for (Installed item : installed) if (item.shared) anyShared = true;
             updated += installPodiumForSodium(ids.contains(SODIUM_ID) ? SODIUM_ID : null, false, profile,
-                    ids, new HashSet<>(), 0);
+                    ids, new HashSet<>(), 0, anyShared);
         }
         return updated;
     }

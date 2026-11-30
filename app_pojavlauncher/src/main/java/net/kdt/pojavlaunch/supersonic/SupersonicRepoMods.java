@@ -701,8 +701,8 @@ public final class SupersonicRepoMods {
                     continue; // this build was installed before: leave it as it is
                 }
 
-                File oldJar = new File(modsDir, record.file);
-                File oldDisabled = new File(modsDir, record.file + ".disabled");
+                File oldJar = SharedModLibrary.existingModFile(modsDir, record.file, false);
+                File oldDisabled = SharedModLibrary.existingModFile(modsDir, record.file, true);
                 boolean disabled = !oldJar.exists() && oldDisabled.exists();
                 boolean removedByUser = !oldJar.exists() && !oldDisabled.exists();
                 if (removedByUser) {
@@ -712,7 +712,7 @@ public final class SupersonicRepoMods {
 
                 // An update replaces the old build, and a mod that the user disabled stays disabled
                 File target = new File(modsDir, disabled ? fileName + ".disabled" : fileName);
-                if (!copyInto(cached, target)) {
+                if (!shareOrCopy(cached, target, loader)) {
                     note(report, "  - " + fileName + ": could not be copied");
                     continue;
                 }
@@ -748,7 +748,7 @@ public final class SupersonicRepoMods {
                 note(report, "  - " + fileName + ": already installed");
                 continue;
             }
-            if (copyInto(cached, target)) {
+            if (shareOrCopy(cached, target, loader)) {
                 state.mods.put(modId, installed(fileName, entry));
                 stateChanged = true;
                 changes++;
@@ -807,9 +807,15 @@ public final class SupersonicRepoMods {
         if (files == null) return false;
         for (File file : files) {
             String name = file.getName();
-            if (!file.isFile() || !(name.endsWith(".jar") || name.endsWith(".jar.disabled"))) continue;
+            File readable = file;
+            if (SharedModLibrary.isShortcutName(name)) {
+                readable = SharedModLibrary.shortcutJar(file); // a shared mod (shortcut)
+                if (readable == null) continue;
+            } else if (!file.isFile() || !(name.endsWith(".jar") || name.endsWith(".jar.disabled"))) {
+                continue;
+            }
             try {
-                if (modId.equals(ModJarInfo.read(file).id)) return true;
+                if (modId.equals(ModJarInfo.read(readable).id)) return true;
             } catch (IOException ignored) {
                 // not a readable mod
             }
@@ -839,6 +845,31 @@ public final class SupersonicRepoMods {
     }
 
     // ------------------------------------------------------------------ small helpers
+
+    /**
+     * Low storage footprint: puts the jar into the instance as a link to the shared library, so
+     * that many instances do not each keep their own copy. When sharing is not possible (switched
+     * off, or this loader and phone cannot use shortcuts) a normal copy is made, as before.
+     */
+    private static boolean shareOrCopy(File source, File target, String loader) {
+        File dir = target.getParentFile();
+        if (SharedModLibrary.isEnabled() && dir != null) {
+            try {
+                if (SharedModLibrary.installFromFile(source, dir, target.getName(), ModJarInfo.FABRIC.equals(loader))) {
+                    return true;
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "Could not share " + target.getName() + ", making a copy: " + e.getMessage());
+            }
+        }
+        if (dir != null) {
+            // A normal copy replaces an older shortcut of the same mod, so the mod is not loaded twice
+            String name = target.getName();
+            SharedModLibrary.deleteShortcutVariants(dir,
+                    name.endsWith(".disabled") ? name.substring(0, name.length() - ".disabled".length()) : name);
+        }
+        return copyInto(source, target);
+    }
 
     /** Copies through a temporary file, so the game never sees a half written jar. */
     private static boolean copyInto(File source, File target) {
