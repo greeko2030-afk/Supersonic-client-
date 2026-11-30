@@ -21,6 +21,15 @@
             android:title="Check Supersonic mods now" />
         <SwitchPreference
             android:defaultValue="true"
+            android:key="supersonic_shared_mods"
+            android:summary="Low storage footprint. Every mod is stored once in a shared library, and instances only get a shortcut instead of their own copy. This saves a lot of space when several instances use the same mods. Shortcuts work in Fabric instances; other loaders only share when the phone allows file links, otherwise they keep normal files."
+            android:title="Low storage footprint (shared mods)" />
+        <Preference
+            android:key="supersonic_shared_mods_optimize"
+            android:summary="Replaces mod files that exist more than once (in several instances) with shortcuts to one shared copy, and removes shared files that nothing uses."
+            android:title="Optimize storage now" />
+        <SwitchPreference
+            android:defaultValue="true"
             android:key="supersonic_fast_launch"
             android:summary="Does not hash or look up files that are already downloaded and have the right size. Launches much faster. Turn off to verify every file again."
             android:title="Fast launch" />
