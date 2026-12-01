@@ -11,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
@@ -34,6 +35,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -49,6 +51,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *     (the download keeps going even after the intro is finished).
  *  4. When the download is finished, the APK is checked (same package name, not a downgrade)
  *     and installed with PackageInstaller.
+ *
+ * Small updates (USE_DELTA_UPDATE): before the full download, DeltaApkUpdater builds the new APK from
+ * the APK that is installed now and downloads only the parts that changed (usually a few MB instead
+ * of the whole 170+ MB). When that is not possible, the full download is used as before.
  *
  * No receiver is declared in AndroidManifest.xml on purpose. PojavApplication wraps its base
  * context (LocaleUtils), and Android crashes when it starts a manifest receiver in that case
@@ -88,6 +94,12 @@ public final class AppUpdater {
      */
     private static final String APP_VERSION = "";
 
+    /**
+     * true: download only the changed parts of the new APK (small update). The full download is
+     * used automatically when this is not possible. Set to false to always download everything.
+     */
+    private static final boolean USE_DELTA_UPDATE = true;
+
     /** true: download only on Wi-Fi (the APK is big, so this can save mobile data). */
     private static final boolean WIFI_ONLY = false;
 
@@ -105,6 +117,8 @@ public final class AppUpdater {
     private static final String K_DL_ID = "download_id";
     private static final String K_DL_TAG = "download_tag";
     private static final String K_DL_DONE = "download_done";
+    private static final String K_DL_DELTA = "download_is_small_update"; // the file was built as a small update
+    private static final String K_DELTA_FAILED_TAG = "small_update_failed_tag";
     private static final String K_PENDING_TAG = "pending_tag";
     private static final String K_PENDING_START = "pending_started_at";
 
@@ -231,9 +245,18 @@ public final class AppUpdater {
             default:
                 // Signature mismatch, invalid APK, conflict... retrying never works for this release.
                 String tag = p.getString(K_PENDING_TAG, p.getString(K_DL_TAG, ""));
+                boolean smallUpdate = p.getBoolean(K_DL_DELTA, false);
                 p.edit().remove(K_PENDING_TAG).remove(K_PENDING_START).apply();
-                markFailed(context, p, tag);
-                showToast(context, "Update failed: " + message);
+                if (smallUpdate) {
+                    // Only the small update failed. The next check uses the full download.
+                    p.edit().putString(K_DELTA_FAILED_TAG, tag).apply();
+                    clearDownload(context, p);
+                    showToast(context, "The small update could not be installed (" + message
+                            + "). The full update is used next time.");
+                } else {
+                    markFailed(context, p, tag);
+                    showToast(context, "Update failed: " + message);
+                }
         }
     }
 
@@ -306,6 +329,10 @@ public final class AppUpdater {
                     + APK_NAMES[0]);
             return;
         }
+        if (USE_DELTA_UPDATE && !latest.equals(p.getString(K_DELTA_FAILED_TAG, ""))
+                && tryDeltaUpdate(ctx, p, latest, apkUrl)) {
+            return; // the small update is ready and its installation was started
+        }
         status(ctx, "Update found: " + latest + ". Downloading in background...");
         startDownload(ctx, p, latest, apkUrl);
         watchDownload(ctx);
@@ -326,7 +353,7 @@ public final class AppUpdater {
             Log.i(TAG, "Update " + pendingTag + " installed successfully");
             e.putString(K_INSTALLED_TAG, pendingTag);
             deleteApk(ctx);
-            e.remove(K_DL_ID).remove(K_DL_TAG).remove(K_DL_DONE);
+            e.remove(K_DL_ID).remove(K_DL_TAG).remove(K_DL_DONE).remove(K_DL_DELTA);
         }
         e.remove(K_PENDING_TAG).remove(K_PENDING_START).apply();
     }
@@ -450,6 +477,83 @@ public final class AppUpdater {
         return t.getClass().getSimpleName() + (message == null ? "" : ": " + message);
     }
 
+    // ================================================================== small update
+
+    /**
+     * Builds the new APK from the installed one and downloads only what changed.
+     *
+     * @return true when the new APK is ready and its installation was started; false when the
+     *         caller must use the full download
+     */
+    private static boolean tryDeltaUpdate(Context ctx, SharedPreferences p, String tag, String apkUrl) {
+        try {
+            File apk = getApkFile(ctx);
+            ApplicationInfo appInfo = ctx.getApplicationInfo();
+            if (apk == null || appInfo.sourceDir == null) return false;
+            if (appInfo.splitSourceDirs != null && appInfo.splitSourceDirs.length > 0) return false; // split APKs
+            if (WIFI_ONLY && isMetered(ctx)) return false; // the full download waits for Wi-Fi by itself
+
+            clearDownload(ctx, p); // remove an older download first
+            status(ctx, "Update " + tag + " found. Preparing a small update...");
+            DeltaApkUpdater.Result result = DeltaApkUpdater.build(new File(appInfo.sourceDir), apkUrl, apk);
+            if (!result.ok) {
+                Log.w(TAG, "Small update is not possible: " + result.message);
+                status(ctx, "Small update is not possible (" + result.message + "). Using the full download.");
+                deleteApk(ctx);
+                return false;
+            }
+            if (!isSignedApk(ctx, apk)) {
+                status(ctx, "The small update did not pass the signature check. Using the full download.");
+                deleteApk(ctx);
+                return false;
+            }
+            status(ctx, "Small update ready: " + formatMegabytes(result.downloadedBytes)
+                    + " downloaded instead of " + formatMegabytes(result.totalBytes) + ".");
+            p.edit()
+                    .putString(K_DL_TAG, tag)
+                    .putBoolean(K_DL_DONE, true)
+                    .putBoolean(K_DL_DELTA, true)
+                    .remove(K_DL_ID)
+                    .apply();
+            installDownloadedApk(ctx, p, tag);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "Small update failed", t);
+            deleteApk(ctx);
+            return false;
+        }
+    }
+
+    /** Android checks the signature of the file (it reads the whole APK), so a wrong file is found before installing. */
+    @SuppressWarnings("deprecation")
+    private static boolean isSignedApk(Context ctx, File apk) {
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            if (Build.VERSION.SDK_INT >= 28) {
+                PackageInfo info = pm.getPackageArchiveInfo(apk.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
+                return info != null && info.signingInfo != null && info.signingInfo.getApkContentsSigners().length > 0;
+            }
+            PackageInfo info = pm.getPackageArchiveInfo(apk.getAbsolutePath(), PackageManager.GET_SIGNATURES);
+            return info != null && info.signatures != null && info.signatures.length > 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean isMetered(Context ctx) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            return cm != null && cm.isActiveNetworkMetered();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static String formatMegabytes(long bytes) {
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
     // ================================================================== download
 
     private static void startDownload(Context ctx, SharedPreferences p, String tag, String apkUrl) {
@@ -505,7 +609,7 @@ public final class AppUpdater {
             } catch (Throwable ignored) { }
         }
         deleteApk(ctx);
-        p.edit().remove(K_DL_ID).remove(K_DL_TAG).remove(K_DL_DONE).apply();
+        p.edit().remove(K_DL_ID).remove(K_DL_TAG).remove(K_DL_DONE).remove(K_DL_DELTA).apply();
     }
 
     private static File getApkFile(Context ctx) {
@@ -541,6 +645,9 @@ public final class AppUpdater {
         if (archive == null) {
             Log.w(TAG, "Downloaded file is not a valid APK");
             status(ctx, "Update skipped: downloaded file is not a valid APK");
+            if (p.getBoolean(K_DL_DELTA, false)) {
+                p.edit().putString(K_DELTA_FAILED_TAG, tag).apply(); // use the full download next time
+            }
             clearDownload(ctx, p);
             return;
         }
