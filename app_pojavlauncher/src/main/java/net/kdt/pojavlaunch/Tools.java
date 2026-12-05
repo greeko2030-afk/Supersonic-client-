@@ -546,6 +546,19 @@ public final class Tools {
         return JSONUtils.insertJSONValueList(splitAndFilterEmpty(mcArguments), varArgMap);
     }
 
+    /**
+     * Folder for the temporary files that Minecraft and its libraries create while the game runs
+     * (java.io.tmpdir, TMPDIR, the Mesa shader cache). It is inside the private app data, NOT in the
+     * Android cache folder, so Android's "Clear cache", the automatic cleaning of Android when the phone
+     * is low on storage, and the cleaning buttons of this launcher never delete these files.
+     */
+    public static File getGameTempDir() {
+        if(DIR_DATA == null) return DIR_CACHE;
+        File dir = new File(new File(DIR_DATA, "supersonic_engine"), "game_tmp");
+        if(!dir.isDirectory() && !dir.mkdirs()) return DIR_CACHE; // cannot create it: use the old place
+        return dir;
+    }
+
     private static File getPendingGameArgsFile() {
         return new File(DIR_GAME_HOME, ".supersonic_pending_args");
     }
