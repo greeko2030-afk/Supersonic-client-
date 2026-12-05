@@ -523,7 +523,9 @@ public final class AgentEngine {
     /** Deletes cache, old logs and crash reports. Worlds, mods and settings are never touched. */
     public static String cleanJunk(Context context) {
         long before = junkSize();
-        if (Tools.DIR_CACHE != null) deleteChildren(Tools.DIR_CACHE);
+        // The natives that Minecraft extracts for a version stay. The temporary files that the game
+        // creates while it runs are not in this folder (see Tools.getGameTempDir), so they stay too.
+        if (Tools.DIR_CACHE != null) deleteChildrenExcept(Tools.DIR_CACHE, "natives");
         for (File file : junkFiles()) deleteRecursively(file);
         long freed = Math.max(0, before - junkSize());
         return "Freed " + SupersonicUi.formatBytes(freed);
@@ -639,6 +641,14 @@ public final class AgentEngine {
     private static void deleteChildren(File dir) {
         File[] children = dir.listFiles();
         if (children != null) for (File child : children) deleteRecursively(child);
+    }
+
+    private static void deleteChildrenExcept(File dir, String keepName) {
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (!keepName.equals(child.getName())) deleteRecursively(child);
+        }
     }
 
     private static void deleteRecursively(File file) {

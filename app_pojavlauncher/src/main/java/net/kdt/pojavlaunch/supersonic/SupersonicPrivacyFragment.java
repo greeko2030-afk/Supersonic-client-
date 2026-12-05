@@ -35,7 +35,8 @@ public class SupersonicPrivacyFragment extends LauncherPreferenceFragment {
         mLogsPreference = requirePreference("privacy_delete_logs");
 
         mCachePreference.setOnPreferenceClickListener(preference -> {
-            confirm(mCachePreference.getTitle(), "Delete the launcher cache? Downloaded icons and temporary files will be removed.",
+            confirm(mCachePreference.getTitle(), "Delete the launcher cache? Downloaded icons and launcher temporary files will be removed. "
+                            + "The temporary files that Minecraft creates while it runs are kept.",
                     this::clearCache);
             return true;
         });
@@ -66,7 +67,10 @@ public class SupersonicPrivacyFragment extends LauncherPreferenceFragment {
             if (cache != null) {
                 File[] children = cache.listFiles();
                 if (children != null) {
-                    for (File child : children) FolderManagerFragment.deleteRecursively(child);
+                    for (File child : children) {
+                        if ("natives".equals(child.getName())) continue; // needed by the game
+                        FolderManagerFragment.deleteRecursively(child);
+                    }
                 }
             }
             long freed = Math.max(0, before - cacheSize());
