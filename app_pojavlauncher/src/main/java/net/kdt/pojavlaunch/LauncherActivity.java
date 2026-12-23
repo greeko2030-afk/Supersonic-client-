@@ -291,6 +291,8 @@ public class LauncherActivity extends BaseActivity {
 
         // Check if we are at the root then
         if(getVisibleFragment("ROOT") != null){
+            // The screen shatters, then the app closes (can be switched off in the Launcher settings)
+            if(net.kdt.pojavlaunch.supersonic.ShatterAnimation.closeWithShatter(this)) return;
             finish();
         }
 
