@@ -21,6 +21,11 @@
             android:title="Check Supersonic mods now" />
         <SwitchPreference
             android:defaultValue="true"
+            android:key="supersonic_shatter_exit"
+            android:summary="When you close the launcher (back button on the main screen), the screen breaks into pieces before the app closes."
+            android:title="Shatter animation on exit" />
+        <SwitchPreference
+            android:defaultValue="true"
             android:key="supersonic_shared_mods"
             android:summary="Low storage footprint. Every mod is stored once in a shared library, and instances only get a shortcut instead of their own copy. This saves a lot of space when several instances use the same mods. Shortcuts work in Fabric instances; other loaders only share when the phone allows file links, otherwise they keep normal files."
             android:title="Low storage footprint (shared mods)" />
